@@ -1,0 +1,7 @@
+sim/
+runs/
+results/
+reports/
+*.vcd
+*.out
+code/scripts/signoff_summary

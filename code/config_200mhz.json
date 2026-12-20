@@ -1,0 +1,22 @@
+{
+    "DESIGN_NAME": "risc8_soc_top",
+    "VERILOG_FILES": "dir::src/*.v",
+
+    "CLOCK_PORT": "clk",
+    "CLOCK_PERIOD": 5,
+    "PNR_SDC_FILE": "dir::constraints/risc8_soc_200mhz.sdc",
+    "SIGNOFF_SDC_FILE": "dir::constraints/risc8_soc_200mhz.sdc",
+
+    "FP_CORE_UTIL": 60,
+
+    "GRT_ANTENNA_ITERS": 10,
+    "GRT_ANTENNA_MARGIN": 20,
+
+    "PDN_VOFFSET": 5,
+    "PDN_HOFFSET": 5,
+    "PDN_VWIDTH": 2,
+    "PDN_HWIDTH": 2,
+    "PDN_VPITCH": 30,
+    "PDN_HPITCH": 30,
+    "PDN_SKIPTRIM": true
+}
