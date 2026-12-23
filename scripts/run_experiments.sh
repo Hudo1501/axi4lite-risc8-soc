@@ -21,7 +21,7 @@ for exp in "none" "NO_FORWARDING" "APB_WAIT" "AXI_WAIT" "APB_WAIT+AXI_WAIT"; do
     if [ "$exp" != "none" ]; then
         for d in ${exp//+/ }; do defs="$defs -D$d"; done
     fi
-    iverilog -g2005 $defs -o sim/exp.out tb/tb_soc.v tb/amba_checker.v src/*.v || exit 1
+    iverilog -g2005 $defs -o sim/exp.out tb/tb_soc.v tb/amba_checker.v rtl/*.v || exit 1
     out=$(cd sim && vvp -n exp.out)
 
     cpi=$(echo "$out"    | sed -n 's/.*CPI = \([0-9.]*\).*/\1/p')

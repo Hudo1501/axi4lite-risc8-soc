@@ -1,7 +1,21 @@
+# Simulation outputs
+*.vcd
+*.vvp
+*.fst
+*.out
 sim/
+
+# Flow outputs
 runs/
 results/
 reports/
-*.vcd
-*.out
-code/scripts/signoff_summary
+lib/
+scripts/signoff_summary
+
+# OS and editor temporary files
+.DS_Store
+Thumbs.db
+desktop.ini
+*.swp
+*.swo
+__pycache__/

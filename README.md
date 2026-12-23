@@ -1,185 +1,214 @@
-# AXI4-Lite RISC8 SoC: RTL to GDSII on Sky130
+# AXI4-Lite RISC8 SoC — From RTL to GDSII on SKY130
 
-> A small but complete system-on-chip: a **5-stage pipelined RISC8 CPU** talks to its memory and peripherals over an **AMBA AXI4-Lite** bus, with slow peripherals behind an **AXI4-Lite → APB bridge**. The design is simulated, protocol-checked, synthesized, timing-analyzed and taken to a signed-off layout in **SkyWater Sky130** with LibreLane / OpenROAD.
+> A Verilog system-on-chip: a 5-stage pipelined 8-bit RISC CPU reaches its RAM, timer and ADC over an AMBA AXI4-Lite bus, and its UART and GPIO through an AXI4-Lite to APB bridge. It is taken through simulation, protocol checking, synthesis, equivalence checking, gate-level simulation, static timing analysis and place-and-route with open-source tools.
 
-| | |
-|---|---|
-| **CPU** | RISC8, 8-bit, 5-stage pipeline IF · ID · EX · MEM · WB with forwarding, load-use stall, branch flush and bus freeze |
-| **Main bus** | AMBA AXI4-Lite, 1 master → interconnect → 4 slaves + a default slave (DECERR) |
-| **Peripheral bus** | AMBA APB (AXI4-Lite → APB bridge) for the UART and GPIO |
-| **Peripherals** | 16-byte RAM, P3 timer (PWM, capture, interrupt), SAR ADC controller, 115200-baud UART, 8-bit GPIO |
-| **Technology** | Sky130 HD (`sky130_fd_sc_hd`), 100 MHz target clock (200 MHz tried as well) |
-| **Tools** | Icarus Verilog 12, GTKWave, Yosys, OpenSTA, LibreLane / OpenROAD, KLayout, g++ 13 |
-| **Simulation result** | `TEST PASSED`, 0 AXI and APB protocol errors, CPI = 3.10, the program needs no NOPs |
-| **Layout result** | 0 DRC, 0 LVS, 0 antenna, hold clean at every corner; setup passes only at the tt and ff corners (see [section 7](#7-physical-design-results-100-mhz-vs-200-mhz)) |
+**Project status:** RTL and gate-level simulation pass with 0 protocol errors in RTL, LEC proves 781/781 points, and GDSII layouts were generated at 100 MHz and 200 MHz. At both targets the **typical (TT) and fast (FF) corners pass**, but the **slow corner (SS) has setup violations (WNS −1.722 ns at 100 MHz, −2.818 ns at 200 MHz)**. This is not tapeout-ready, and no silicon or FPGA-board validation is claimed.
 
----
+**Design language:** Verilog · **PDK:** SKY130 HD · **Tools:** Icarus Verilog, GTKWave, Yosys, OpenSTA, LibreLane / OpenROAD, KLayout · **Previous project:** [RISC8 CPU + UART ASIC](https://github.com/Hudo1501/risc8-uart-asic)
+
+![Final layout at 100 MHz](screenshot/F1_KLayout_GDSII_100MHz.png)
 
 ## Contents
 
-1. [System architecture](#1-system-architecture)
-2. [Memory map](#2-memory-map)
-3. [The 5-stage RISC8 CPU](#3-the-5-stage-risc8-cpu)
-4. [How the AXI4-Lite bus and the APB bridge work](#4-how-the-axi4-lite-bus-and-the-apb-bridge-work)
-5. [Real simulation waveforms (GTKWave)](#5-real-simulation-waveforms-gtkwave)
-6. [Verification and experiments](#6-verification-and-experiments)
-7. [Physical design results: 100 MHz vs 200 MHz](#7-physical-design-results-100-mhz-vs-200-mhz)
-8. [Repository layout](#8-repository-layout)
-9. [How to reproduce](#9-how-to-reproduce)
-10. [Lessons learned and future work](#10-lessons-learned-and-future-work)
+1. [Overview](#1-overview)
+2. [System architecture](#2-system-architecture)
+3. [CPU and instruction set](#3-cpu-and-instruction-set)
+4. [AXI4-Lite, APB and memory map](#4-axi4-lite-apb-and-memory-map)
+5. [Repository structure](#5-repository-structure)
+6. [Getting started](#6-getting-started)
+7. [Verification](#7-verification)
+8. [Synthesis and performance](#8-synthesis-and-performance)
+9. [Physical design and signoff](#9-physical-design-and-signoff)
+10. [Limitations and next steps](#10-limitations-and-next-steps)
+11. [Credits](#11-credits)
 
----
+## 1. Overview
 
-## 1. System architecture
+After reset, the CPU prints `OK` over the UART and sets up a 25 % PWM. It then loops: it reads the ADC, stores the code in RAM, shows it on GPIO and prints the voltage, for example `625mV`. A byte received on the UART becomes the new PWM compare value.
+
+| Component | Specification |
+| --- | --- |
+| CPU | 8-bit datapath, 16-bit instructions, 5 stages (IF, ID, EX, MEM, WB) |
+| Hazard handling | Forwarding, load-use stall, branch flush, bus freeze; no NOPs needed |
+| Program memory | 256 × 16-bit ROM written in Verilog, not on the bus |
+| Main bus | AXI4-Lite, 32-bit data, 1 master, 4 slaves and a default slave |
+| Peripheral bus | APB, behind an AXI4-Lite to APB bridge |
+| Peripherals | 16-byte RAM, 16-bit timer (PWM, capture, IRQ), SAR ADC controller, UART, GPIO |
+| Clock target | 100 MHz (`CLKS_PER_BIT = 868`, 115,200 baud); 200 MHz also tried |
+| Chip pins | `clk`, `rst_n`, `uart_rx`, `uart_tx`, `gpio_out[7:0]`, `cap_in`, `pwm_out`, `timer_irq`, `adc_dac[7:0]`, `adc_sample`, `adc_cmp`, `bus_err`, `halted` |
+
+The DAC, sample-and-hold and comparator of the ADC are outside the chip.
+
+## 2. System architecture
 
 ```mermaid
 flowchart LR
-    ROM["prog_rom<br/>256 x 16 bit"] -->|instr| CPU["risc8_pipe<br/>IF ID EX MEM WB"]
-    CPU -->|"LD / ST<br/>req, we, addr, wdata"| M["axil_master"]
-    M <-->|"AXI4-Lite<br/>AW W B AR R"| IC["axil_interconnect<br/>address decoder"]
-    IC <--> RAM["axil_ram<br/>0x00-0x0F"]
-    IC <--> ADC["axil_adc<br/>0x10-0x1F<br/>SAR ADC + BCD"]
-    IC <--> TMR["axil_timer<br/>0x30-0x3F<br/>PWM, capture, IRQ"]
-    IC <--> BR["axil2apb<br/>0xE0-0xFF"]
-    IC -.->|"any other address"| DEF["default slave<br/>DECERR"]
-    BR <-->|APB| GPIO["apb_gpio<br/>0xE0"]
-    BR <-->|APB| UART["apb_uart<br/>0xF0"]
-    TMR --> P1(("pwm_out<br/>timer_irq"))
-    ADC --> P2(("adc_dac<br/>adc_sample"))
-    UART --> P3(("uart_tx"))
-    GPIO --> P4(("gpio_out[7:0]"))
+    ROM["prog_rom\n256 x 16"] -->|instr| CPU["risc8_pipe\nIF ID EX MEM WB"]
+    CPU -->|pc| ROM
+    CPU <-->|"LD / ST"| M["axil_master"]
+    M <-->|"AXI4-Lite"| IC{"axil_interconnect"}
+    IC <--> RAM["axil_ram\n0x00-0x0F"]
+    IC <--> ADC["axil_adc\n0x10-0x1F"]
+    IC <--> TMR["axil_timer\n0x30-0x3F"]
+    IC <--> BR["axil2apb\n0xE0-0xFF"]
+    IC -.->|other| DEF["default slave\nDECERR"]
+    BR <-->|APB| GPIO["apb_gpio\n0xE0"]
+    BR <-->|APB| UART["apb_uart\n0xF0"]
 ```
 
-Key ideas:
+![Top-level schematic](screenshot/F3_Schematic_Top.png)
 
-- **Instructions** come from a local ROM (not over the bus), so the CPU can fetch one instruction every cycle.
-- **Data** accesses (`LD` / `ST`) go through `axil_master`, which turns the CPU's 8-bit request into a 32-bit AXI4-Lite transaction. The byte is copied to all 4 lanes and `WSTRB` enables only lane `addr[1:0]`.
-- The **interconnect** decodes the address, routes the transaction to the right slave and remembers which slave is answering until the response (B or R) arrives. An address that belongs to no slave is answered by the **default slave** with `DECERR`.
-- The **timer and ADC** (from project P3) share one adapter, `axil2reg8`, that turns AXI4-Lite into a simple 8-bit register interface.
-- The **UART and GPIO** are slow peripherals, so they sit behind the `axil2apb` bridge and only need a 2-phase APB interface.
-- The `bus_err` pin goes to 1 (and stays 1) after any response that is not `OKAY`.
+| CPU pipeline | ALU |
+| --- | --- |
+| ![CPU](screenshot/F4_Schematic_CPU.png) | ![ALU](screenshot/F5_Schematic_ALU.png) |
 
-## 2. Memory map
+## 3. CPU and instruction set
 
-The CPU uses 8-bit addresses, zero-extended to 32 bits on the bus.
+| Opcode | Instruction | Operation |
+| --- | --- | --- |
+| `0` | `NOP` | — |
+| `1`–`5` | `ADD SUB AND OR XOR rd, rs1, rs2` | `rd = rs1 op rs2` |
+| `6`, `7` | `SHL`, `SHR rd, rs1` | shift by one bit |
+| `8` | `LDI rd, imm` | `rd = imm` |
+| `9` | `ADDI rd, imm` | `rd = rd + imm` |
+| `A` | `LD rd, [rs1]` | `rd = mem[rs1]` (AXI4-Lite read) |
+| `B` | `ST rd, [rs1]` | `mem[rs1] = rd` (AXI4-Lite write) |
+| `C`, `D` | `BEQZ`, `BNEZ rd, addr` | branch on `rd == 0` / `rd != 0` |
+| `E` | `JMP addr` | `pc = addr` |
+| `F` | `HALT` | stop until reset |
 
-| Address | Slave | Register | R/W | Meaning |
-|---|---|---|---|---|
-| `0x00-0x0F` | RAM | 16 bytes | R/W | Data memory |
-| `0x10` | ADC | `ADC_DATA` | R | Code 0-255; reading clears `ADC_STAT[0]` and freezes MVH/MVL |
-| `0x11` | ADC | `ADC_MVH` | R | Hundreds digit of mV |
-| `0x12` | ADC | `ADC_MVL` | R | `[7:4]` tens, `[3:0]` ones of mV |
-| `0x13` | ADC | `ADC_STAT` | R | `[0]` new result |
-| `0x30` | Timer | `CTRL` | R/W | `[0]` EN `[1]` PWM_EN `[2]` CAP_EDGE `[3]` CAP_EN `[4]` OVF_IE `[5]` CMP_IE `[6]` CAP_IE `[7]` CLR |
-| `0x31` | Timer | `PSC` | R/W | tick = clk / 2^PSC |
-| `0x32/0x33` | Timer | `CNT` | R/W | Write LO then HI; read LO then HI |
-| `0x34/0x35` | Timer | `TOP` | R/W | Top value, reset 0xFFFF |
-| `0x36/0x37` | Timer | `CMP` | R/W | `pwm_out = CNT < CMP` |
-| `0x38/0x39` | Timer | `CAP` | R | CNT at the capture edge |
-| `0x3A` | Timer | `STATUS` | R/W1C | `[0]` OVF `[1]` CMP `[2]` CAP |
-| `0x3B-0x3F` | Timer | - | - | Answers `SLVERR` |
-| `0xE0` | GPIO (APB) | `GPIO` | R/W | `gpio_out[7:0]` |
-| `0xF0` | UART (APB) | `TXDATA` | W | Byte to send |
-| `0xF4` | UART (APB) | `STATUS` | R | `[0]` tx_busy `[1]` rx_valid |
-| `0xF8` | UART (APB) | `RXDATA` | R | Received byte; reading clears rx_valid |
-| other | default slave | - | - | Answers `DECERR`, `bus_err = 1` |
+| Hazard | Handling |
+| --- | --- |
+| Data | Forwarding from EX/MEM and MEM/WB to EX, and a MEM/WB to ID bypass |
+| Load-use | 1-cycle stall |
+| Taken branch or jump | Resolved in EX, flushes 2 instructions |
+| Bus wait | The whole pipeline freezes until the transfer completes |
 
-## 3. The 5-stage RISC8 CPU
+## 4. AXI4-Lite, APB and memory map
 
-The 16-bit instruction set is unchanged from project P4, so old programs run as they are. The only difference is that every `LD` / `ST` is now an AXI4-Lite transaction.
+A transfer happens on the rising clock edge where `VALID` and `READY` are both 1. `VALID` stays high and the payload stays stable until then. The master copies each byte to all 4 lanes, and `WSTRB` enables lane `addr[1:0]`.
 
-| Opcode | Instruction | Format | Does |
-|---|---|---|---|
-| 1-5 | ADD SUB AND OR XOR | `op rd rs1 rs2` | rd = rs1 (op) rs2 |
-| 6, 7 | SHL, SHR | `op rd rs1` | rd = rs1 shifted by 1 |
-| 8 | LDI | `op rd imm8` | rd = imm8 |
-| 9 | ADDI | `op rd imm8` | rd = rd + imm8 |
-| A | LD | `op rd rs1` | rd = mem[rs1] (AXI4-Lite read) |
-| B | ST | `op rd rs1` | mem[rs1] = rd (AXI4-Lite write) |
-| C, D | BEQZ, BNEZ | `op rd addr8` | Branch if rd == 0 / != 0 |
-| E | JMP | `op addr8` | pc = addr8 |
-| F | HALT | `op` | Stop |
+| Channel | Direction | Carries |
+| --- | --- | --- |
+| AW, W | master → slave | write address, write data and strobes |
+| B | slave → master | write response |
+| AR | master → slave | read address |
+| R | slave → master | read data and response |
 
-All hazards are handled in hardware, so the program **needs no NOPs**:
+The bridge runs `IDLE → SETUP → ACCESS → RESP` and waits in `ACCESS` while `PREADY = 0`. Any response other than `OKAY` sets the sticky `bus_err` pin.
 
-| Hazard | How it is handled |
-|---|---|
-| Data hazard | Forwarding EX/MEM → EX and MEM/WB → EX, plus a write-through bypass MEM/WB → ID |
-| Load-use | 1-cycle stall (a bubble into EX) |
-| Branch / JMP | Decided in EX; if taken, IF/ID and ID/EX are flushed (2-cycle penalty) |
-| Bus wait | While a LD/ST in MEM waits for the bus, the whole pipeline freezes |
+| Address | Register | Access |
+| --- | --- | --- |
+| `0x00`–`0x0F` | Data RAM | read / write |
+| `0x10` | ADC code; reading clears the new-result flag | read |
+| `0x11`, `0x12` | ADC millivolts in BCD: hundreds, then tens and ones | read |
+| `0x13` | ADC status: bit 0 new result | read |
+| `0x30`, `0x31` | Timer `CTRL`, `PSC` | read / write |
+| `0x32`–`0x37` | Timer `CNT`, `TOP`, `CMP` (low byte, high byte) | read / write |
+| `0x38`, `0x39` | Timer `CAP` | read |
+| `0x3A` | Timer status: overflow, compare, capture | read / write 1 to clear |
+| `0x3B`–`0x3F` | Unused, answers `SLVERR` | — |
+| `0xE0` | GPIO output | read / write |
+| `0xF0` | UART TX data | write: starts a frame |
+| `0xF4` | UART status: bit 0 `tx_busy`, bit 1 `rx_valid` | read |
+| `0xF8` | UART RX data | read: clears `rx_valid` |
+| Unmapped regions | Default slave, answers `DECERR` | — |
 
-The forwarding select is computed in ID and stored in the ID/EX register, so EX only has to pick a value. The "is the branch register zero?" test is also computed in parallel from each possible source. Both tricks shorten the CPU's critical path.
+| AXI4-Lite interconnect | AXI4-Lite to APB bridge | APB UART |
+| --- | --- | --- |
+| ![Interconnect](screenshot/F6_Schematic_AXI_Interconnect.png) | ![Bridge](screenshot/F7_Schematic_AXI_APB_Bridge.png) | ![UART](screenshot/F8_Schematic_APB_UART.png) |
 
-## 4. How the AXI4-Lite bus and the APB bridge work
+## 5. Repository structure
 
-**AXI4-Lite** has 5 independent channels, each with a `VALID` / `READY` handshake. A transfer happens on the rising clock edge where both `VALID` and `READY` are 1.
-
-| Channel | Direction | Main signals |
-|---|---|---|
-| AW (write address) | master → slave | `AWADDR`, `AWPROT`, `AWVALID` / `AWREADY` |
-| W (write data) | master → slave | `WDATA`, `WSTRB`, `WVALID` / `WREADY` |
-| B (write response) | slave → master | `BRESP`, `BVALID` / `BREADY` |
-| AR (read address) | master → slave | `ARADDR`, `ARPROT`, `ARVALID` / `ARREADY` |
-| R (read data) | slave → master | `RDATA`, `RRESP`, `RVALID` / `RREADY` |
-
-Every module in this project follows two rules: `VALID` comes from a flip-flop and **stays high until `READY`**, and while it waits **the payload does not change**. Responses: `00` OKAY, `10` SLVERR, `11` DECERR.
-
-**APB** is simpler: one transfer at a time, in two phases.
-
+```text
+axi4lite-risc8-soc/
+├── .gitignore
+├── README.md
+├── Presentation.pdf
+├── Makefile
+├── config.json                 # LibreLane, 100 MHz
+├── config_200mhz.json          # LibreLane, 200 MHz option
+├── rtl/
+│   ├── risc8_soc_top.v
+│   ├── risc8_pipe.v, alu.v, regfile.v, prog_rom.v
+│   ├── axil_master.v, axil_interconnect.v
+│   ├── axil_ram.v, axil2reg8.v
+│   ├── axil_timer.v, gp_timer.v
+│   ├── axil_adc.v, adc_periph.v, adc_sar.v, adc_to_bcd.v
+│   ├── axil2apb.v, apb_gpio.v
+│   └── apb_uart.v, uart_tx.v, uart_rx.v
+├── tb/
+│   ├── tb_soc.v
+│   └── amba_checker.v
+├── constraints/
+│   ├── risc8_soc.sdc
+│   └── risc8_soc_200mhz.sdc
+├── scripts/
+│   ├── run_sim.sh, run_experiments.sh
+│   ├── run_synth.sh, run_lec.sh, run_gls.sh
+│   ├── run_sta.sh, sta.tcl
+│   └── signoff_summary.cpp
+└── screenshot/                 # layouts, schematics, waveforms, logs
 ```
-SETUP  : PSEL = 1, PENABLE = 0   (address, direction and data are set up)
-ACCESS : PSEL = 1, PENABLE = 1   (the slave answers; it may hold PREADY = 0 to add wait states)
+
+## 6. Getting started
+
+**Simulation** needs only Icarus Verilog (GTKWave optional):
+
+```bash
+make sim          # expected: TEST PASSED, ends at 60,850 ns
+make exp          # forwarding and wait-state experiments, 5 x TEST PASSED
+gtkwave sim/tb_soc.vcd
 ```
 
-The `axil2apb` bridge walks through `IDLE → SETUP → ACCESS (→ ACCESS while PREADY = 0) → RESP`. For a write it takes AW + W together and answers on B; for a read it takes AR and answers on R with `PRDATA`. `PSLVERR` becomes `SLVERR`.
+**Synthesis, STA and layout** need LibreLane (Docker) and the SKY130 PDK:
 
-## 5. Real simulation waveforms (GTKWave)
-
-These screenshots come from `sim/tb_soc.vcd` produced by the testbench. Clock is 100 MHz (10 ns period). The full simulation log is in [`waveform/sim_log.txt`](waveform/sim_log.txt).
-
-### 5.1 AXI4-Lite write to the timer (5520-5700 ns)
-
-![AXI4-Lite write](waveform/01_axi_write_timer_5520-5700ns.png)
-
-- 4 back-to-back byte writes: `AWADDR` = `0x34`, `0x35`, `0x36`, `0x37` (the timer's TOP/CMP registers).
-- `WSTRB` goes `1 → 2 → 4 → 8`: each write enables exactly one byte lane, matching `addr[1:0]`.
-- `AWVALID` and `WVALID` rise together, and the slave answers with `AWREADY` / `WREADY` in the same cycle.
-- Next cycle: `BVALID = 1`, `BREADY = 1`, `BRESP = 00` (OKAY). Each write takes about 2 cycles.
-
-### 5.2 AXI4-Lite read from the ADC (11110-11260 ns)
-
-![AXI4-Lite read](waveform/02_axi_read_adc_11110-11260ns.png)
-
-- R channel: data is taken when `RVALID` and `RREADY` are both 1.
-- Read 1 returns `RDATA = 0x01010101`, read 2 returns `RDATA = 0xA0A0A0A0` (the byte is repeated on all 4 lanes; the master picks lane `addr[1:0]`). `0xA0` = 160 is exactly the ADC code the testbench reports (`gpio_out = 0xa0`).
-- `RRESP = 00` (OKAY) throughout. At the end the CPU starts a new write (`AWADDR = 0x05`, storing the result in RAM).
-
-### 5.3 AXI → APB bridge writes a character to the UART (240-330 ns)
-
-![AXI to APB UART write](waveform/03_axi2apb_uart_write_240-330ns.png)
-
-- ~255 ns: AW handshake with `AWADDR = 0xF0`.
-- ~265 ns: the bridge enters the APB **SETUP** phase: `PSEL_UART = 1`, `PADDR = 0xF0`, `PWRITE = 1`, `PWDATA = 0x4F4F4F4F` (the character `'O'`).
-- ~275 ns: **ACCESS** phase, `PENABLE = 1` for one cycle.
-- ~285 ns: APB done, the bridge raises `BVALID = 1` on the AXI side.
-- About 3 cycles from AW to B: the price of crossing the bridge, in exchange for a very simple interface on slow peripherals.
-- In normal mode the UART's `PREADY` is tied to 1 (see `code/src/apb_uart.v`); only with `APB_WAIT` defined is it held low for 2 cycles.
-
-## 6. Verification and experiments
-
-The testbench `tb/tb_soc.v` runs the whole chip with an analog ADC model, a UART receiver and the protocol checker `tb/amba_checker.v`. The checker watches every transfer against 5 rules: `VALID` holds until `READY`, the payload is stable while waiting, B only after AW + W, R only after AR, and APB has exactly one SETUP cycle with signals stable until the end of ACCESS.
-
-The program in `prog_rom.v` prints `OK`, sets up the timer (TOP = 255, CMP = 64 → 25 % PWM), then loops: waits for the timer overflow flag, takes a byte received on the UART as the new compare value, reads the ADC, stores the code in RAM, shows it on GPIO and prints the voltage, e.g. `625mV`.
-
+```bash
+librelane --dockerized                 # open the tool shell
+make synth sta                         # inside the tool shell
+exit
+make lec gls                           # needs Yosys and the SKY130 liberty file
+make flow                              # 100 MHz -> runs/run_100mhz
+make flow200                           # 200 MHz -> runs/run_200mhz
+make summary                           # PASS/FAIL table for every corner
 ```
+
+## 7. Verification
+
+| Level | Result |
+| --- | --- |
+| RTL simulation (self-checking) | `TEST PASSED`: UART, GPIO, PWM and capture as expected |
+| AXI4-Lite checker | 56 writes, 608 reads, 0 error responses, 0 protocol errors |
+| APB checker | 552 transfers, 0 protocol errors |
+| Logic equivalence (RTL vs netlist) | 781/781 proven, 0 unproven |
+| Gate-level simulation (functional cell models, no SDF) | PASS |
+
+**AXI4-Lite write to the timer, 5520–5700 ns.** Four byte writes to `0x34`–`0x37`; `WSTRB` steps through `1, 2, 4, 8` and every response is `OKAY`.
+
+![AXI4-Lite write](screenshot/F9_GTKWave_AXI_Write.png)
+
+**AXI4-Lite read from the ADC, 11110–11260 ns.** The second read returns `0xA0A0A0A0`, which is ADC code 160.
+
+![AXI4-Lite read](screenshot/F10_GTKWave_AXI_Read.png)
+
+**UART write through the APB bridge, 240–330 ns.** The CPU sends `O` (0x4F): one SETUP cycle, one ACCESS cycle, then `BVALID` on the AXI4-Lite side.
+
+![APB UART write](screenshot/F11_GTKWave_APB_UART_Write.png)
+
+<details>
+<summary>Simulation log</summary>
+
+```text
 [7025000] uart_tx line 1: "OK"
 [23495000] uart_tx line 2: "625mV"
 [24100000] gpio_out = 0xa0  (ADC code 160)
 [31410000] pwm_out: 128 clocks high, 384 low  (duty 25 %)
 [31505000] timer_irq = 1 after the capture edge
+[35705000] uart_tx line 3: "625mV"
 [41650000] pwm_out: 256 clocks high, 256 low  (duty 50 %)
+[47935000] uart_tx line 4: "625mV"
 [60145000] uart_tx line 5: "296mV"
+[60850000] gpio_out = 0x4c  (ADC code 76)
 AXI4-Lite check: 56 writes (AW 56, W 56, B 56), 608 reads (AR 608, R 608), 0 error responses, 0 protocol errors
 APB check: 552 transfers, 0 wait-state cycles, 0 protocol errors
 Pipeline: 1956 instructions in 6075 cycles, CPI = 3.10
@@ -187,150 +216,66 @@ Lost cycles: 2432 bus wait (freeze), 546 branch flush, 592 hazard stall
 TEST PASSED
 ```
 
-**ON / OFF experiments** (`make exp`); every variant gives `TEST PASSED` with 0 protocol errors:
+</details>
 
-| Variant | CPI | Freeze | Flush | Stall | Note |
-|---|---|---|---|---|---|
-| Normal | 3.10 | 2432 | 546 | 592 | |
-| `NO_FORWARDING` | 4.03 | 1869 | 400 | 1909 | Stall cycles rise from 592 to 1909 |
-| `APB_WAIT` | 3.60 | 2980 | 456 | 501 | Every UART access is 2 cycles longer |
-| `AXI_WAIT` | 3.20 | 2559 | 527 | 573 | Every timer/ADC access is 2 cycles longer |
-| `APB_WAIT + AXI_WAIT` | 3.73 | 3102 | 437 | 483 | Both |
+## 8. Synthesis and performance
 
-CPI goes up in every experiment, yet the run time hardly changes (about 61 µs): the program is limited by the UART (**I/O-bound**). To make it faster you would speed up the UART, not the CPU. The experiments also show that the handshake keeps the design correct for any slave speed.
+Mapped cell area: **36,002 µm²** (Yosys, before layout).
 
-After synthesis the project also runs **LEC** (the netlist is equivalent to the RTL) and **GLS** (the gate-level netlist passes the same testbench); see `scripts/run_lec.sh` and `scripts/run_gls.sh`.
+The baseline runs 1,956 instructions in 6,075 cycles. Each experiment changes one design switch and still passes with 0 protocol errors:
 
-## 7. Physical design results: 100 MHz vs 200 MHz
+| Experiment | CPI | Bus freeze | Branch flush | Hazard stall |
+| --- | ---: | ---: | ---: | ---: |
+| Baseline | 3.10 | 2,432 | 546 | 592 |
+| `NO_FORWARDING` | 4.03 | 1,869 | 400 | 1,909 |
+| `APB_WAIT` | 3.60 | 2,980 | 456 | 501 |
+| `AXI_WAIT` | 3.20 | 2,559 | 527 | 573 |
+| `APB_WAIT` + `AXI_WAIT` | 3.73 | 3,102 | 437 | 483 |
 
-| Layout at 100 MHz | Layout at 200 MHz |
-|---|---|
-| ![Layout 100 MHz](layout/layout_100MHz.png) | ![Layout 200 MHz](layout/layout_200MHz.png) |
+## 9. Physical design and signoff
 
-Numbers from LibreLane's `metrics.json` (time in ns, area in µm²). Original table: [`layout/signoff_100_vs_200MHz.png`](layout/signoff_100_vs_200MHz.png).
+| GDSII at 100 MHz (KLayout) | GDSII at 200 MHz (KLayout) |
+| --- | --- |
+| ![100 MHz](screenshot/F1_KLayout_GDSII_100MHz.png) | ![200 MHz](screenshot/F2_KLayout_GDSII_200MHz.png) |
+
+Die area 103,745 µm² · core area 93,049.2 µm² in both runs.
 
 | Metric | 100 MHz | 200 MHz |
-|---|---|---|
-| Setup WNS | -1.72 | -2.82 |
-| Setup TNS | -20.72 | -446.95 |
-| Setup violations | 80 | 2047 |
-| Hold WS / hold violations | 0.105 / 0 | 0.105 / 0 |
-| Cell count | 5403 | 5611 |
-| Cell area | 53 805 | 57 608 |
-| Core / die area | 93 049 / 103 745 | 93 049 / 103 745 |
+| --- | ---: | ---: |
+| Setup WNS (ns) | **−1.722** | **−2.818** |
+| Setup TNS (ns) | **−20.724** | **−446.953** |
+| Setup violations | 80 | 2,047 |
+| Hold worst slack (ns) | +0.105 | +0.105 |
+| Cell count | 5,403 | 5,611 |
+| Cell area (µm²) | 53,805.4 | 57,607.8 |
 | Utilization | 57.8 % | 61.9 % |
-| Clock buffers / timing repair buffers | 127 / 834 | 127 / 1043 |
-| Wirelength | 132 319 | 137 764 |
-| Routing / Magic / KLayout DRC, LVS, Antenna | 0 / 0 / 0, 0, 0 | 0 / 0 / 0, 0, 0 |
+| Timing repair buffers | 834 | 1,043 |
+| Slew / cap / fanout violations | 64 / 7 / 28 | 63 / 7 / 27 |
+| DRC / LVS / antenna errors | 0 / 0 / 0 | 0 / 0 / 0 |
 
-**Setup worst slack per corner** (ns):
+Setup worst slack at the slowest RC corner (max):
 
 | Corner | 100 MHz | 200 MHz |
-|---|---|---|
-| ff, -40 °C, 1.95 V (max RC) | +5.16 | +1.44 |
-| tt, 25 °C, 1.80 V (max RC) | +3.76 | +0.81 |
-| ss, 100 °C, 1.60 V (max RC) | **-1.72** | **-2.82** |
-| ss, 100 °C, 1.60 V (nom RC) | -1.37 | -2.67 |
-| ss, 100 °C, 1.60 V (min RC) | -1.02 | -2.63 |
+| --- | ---: | ---: |
+| FF (−40 °C, 1.95 V) | +5.157 | +1.440 |
+| TT (25 °C, 1.80 V) | +3.757 | +0.808 |
+| SS (100 °C, 1.60 V) | **−1.722** | **−2.818** |
 
-What the numbers say:
+<details>
+<summary>Full comparison from the terminal</summary>
 
-- The layout is physically clean (0 DRC, 0 LVS, 0 antenna) and **hold passes at every corner** for both clock targets.
-- At **100 MHz**, setup passes at the tt and ff corners but **is still negative at the slow ss corner (WNS -1.72 ns, 80 failing paths)**. The chip works at 100 MHz under typical and fast conditions; at the worst-case corner the safe clock is lower, about 1 / (10 + 1.72) ns ≈ **85 MHz**.
-- At **200 MHz** the violations grow sharply (TNS about 21× larger, about 25× more failing paths); the tool adds 209 extra timing-repair buffers but cannot close timing. This is the purpose of the "with error" experiment: to show what a timing-closure failure looks like.
+![Signoff comparison](screenshot/F12_Terminal_Signoff_100_vs_200MHz.png)
 
-## 8. Repository layout
+</details>
 
-```
-.
-├── README.md
-├── code/                         # the complete runnable project (run commands from here)
-│   ├── Makefile                  # make sim | exp | synth | sta | lec | gls | flow | flow200 | summary
-│   ├── config.json               # LibreLane, 100 MHz
-│   ├── config_200mhz.json        # LibreLane, 200 MHz
-│   ├── constraints/
-│   │   ├── risc8_soc.sdc         # 10 ns clock, uncertainty, I/O delays, load
-│   │   └── risc8_soc_200mhz.sdc  # 5 ns clock
-│   ├── src/                      # Verilog-2005 RTL
-│   │   ├── risc8_soc_top.v       # chip top level
-│   │   ├── risc8_pipe.v          # 5-stage pipelined CPU
-│   │   ├── alu.v, regfile.v      # ALU and register file (P4 interface)
-│   │   ├── prog_rom.v            # the program the CPU runs
-│   │   ├── axil_master.v         # CPU LD/ST -> AXI4-Lite
-│   │   ├── axil_interconnect.v   # 1 master -> 4 slaves + DECERR default slave
-│   │   ├── axil_ram.v            # 16-byte RAM slave
-│   │   ├── axil2reg8.v           # AXI4-Lite -> 8-bit register adapter
-│   │   ├── axil_timer.v, gp_timer.v                         # P3 timer
-│   │   ├── axil_adc.v, adc_periph.v, adc_sar.v, adc_to_bcd.v  # ADC
-│   │   ├── axil2apb.v            # AXI4-Lite -> APB bridge + APB decoder
-│   │   ├── apb_uart.v, uart_tx.v, uart_rx.v                 # UART on APB
-│   │   └── apb_gpio.v            # GPIO on APB
-│   ├── tb/
-│   │   ├── tb_soc.v              # whole-chip testbench
-│   │   └── amba_checker.v        # AXI4-Lite and APB protocol checkers
-│   └── scripts/
-│       ├── run_sim.sh, run_experiments.sh   # RTL simulation and experiments
-│       ├── run_synth.sh                     # Yosys synthesis
-│       ├── sta.tcl, run_sta.sh              # OpenSTA timing
-│       ├── run_lec.sh, run_gls.sh           # equivalence check, gate-level simulation
-│       └── signoff_summary.cpp              # per-corner PASS/FAIL table from metrics.json
-├── waveform/                     # real GTKWave screenshots + simulation log
-├── layout/                       # KLayout screenshots at 100/200 MHz + signoff table
-└── docs/
-    └── P5_RISC8_SoC_Presentation.pptx   # project presentation slides
-```
+## 10. Limitations and next steps
 
-## 9. How to reproduce
+- **SS setup timing is not closed** at 100 MHz or 200 MHz. The next step is to shorten the critical paths and repeat the flow.
+- Slew, capacitance and fanout violations remain in both runs.
+- The first layout run failed with routing overflow, and the reported runs used a core utilization target of 45 %. The config files here still set `FP_CORE_UTIL` to 60, so lower it to 45 to repeat those runs.
+- Gate-level simulation is functional only. Timing is checked by STA.
+- The master handles one transfer at a time, so the pipeline freezes on every load and store.
 
-Tested on Ubuntu 24.04 (WSL2). Run every command inside `code/`.
+## 11. Credits
 
-```bash
-# Simulation tools
-sudo apt install iverilog gtkwave g++ make
-
-cd code
-
-# 1. RTL simulation of the whole chip  -> last line: TEST PASSED
-make sim
-gtkwave sim/tb_soc.vcd          # view the waveforms
-
-# 2. Forwarding / wait-state experiments table
-make exp
-```
-
-The back end uses LibreLane (Docker) and the Sky130 PDK:
-
-```bash
-# In the LibreLane tool shell (librelane --dockerized)
-make synth        # Yosys
-make sta          # OpenSTA before layout
-
-# In Ubuntu
-make lec          # logic equivalence check
-make gls          # gate-level simulation
-make flow         # layout at 100 MHz -> runs/run_100mhz
-make flow200      # layout at 200 MHz -> runs/run_200mhz
-make summary      # per-corner signoff PASS/FAIL table
-```
-
-To pick an experiment, uncomment the matching `` `define`` line in `tb/tb_soc.v` (`NO_FORWARDING`, `APB_WAIT`, `AXI_WAIT`).
-
-## 10. Lessons learned and future work
-
-**Lessons learned**
-
-- The `VALID` / `READY` handshake lets slaves of any speed connect without changing the master: all 5 wait-state variants are correct.
-- The interconnect must remember which slave it is serving so the response returns to the right place, and it needs a default slave so a bad address cannot hang the bus.
-- Putting slow peripherals behind an APB bridge keeps their interface simple, at the cost of about one extra cycle per access.
-- Signoff has to cover **every corner**: a design that passes at tt can still fail at ss.
-
-**Future work**
-
-- Close timing at the ss corner at 100 MHz: pipeline the branch-decision path, try a lower `FP_CORE_UTIL`, push timing repair harder.
-- Let the master issue overlapping (outstanding) transactions to cut bus-freeze time.
-- Move to full AXI4 (bursts) for the RAM, add a DMA or a second master with an arbiter.
-- Add UART and ADC interrupts to the CPU.
-
----
-
-*Author: [@Hudo1501](https://github.com/Hudo1501). P5 capstone project, GUVI | HCL VLSI course.*
+The RTL, testbench, scripts and constraints follow the course lab manual *P5 Capstone Lab Manual* (GUVI | HCL). The implementation runs, measurements and screenshots reported here are from this project. The course material remains the property of its authors, so no open-source license is attached to this repository.

@@ -19,7 +19,7 @@ NETLIST=results/risc8_soc_top.synth.v
 [ -f "$NETLIST" ] || { echo "ERROR: run scripts/run_synth.sh first"; exit 1; }
 [ -f "$LIB" ]     || { echo "ERROR: liberty file not found: $LIB"; exit 1; }
 mkdir -p reports
-SRC=$(ls src/*.v | tr '\n' ' ')
+SRC=$(ls rtl/*.v | tr '\n' ' ')
 
 $YOSYS -q -l reports/lec.log -p "
     # ---- GOLD design: the RTL ----

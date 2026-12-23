@@ -27,7 +27,7 @@ if [ ! -f "$LIB" ]; then
 fi
 
 mkdir -p results reports
-SRC=$(ls src/*.v | tr '\n' ' ')
+SRC=$(ls rtl/*.v | tr '\n' ' ')
 
 $YOSYS -l reports/synth.log -p "
     # 1. read the Sky130 cell list (as black boxes) and the RTL

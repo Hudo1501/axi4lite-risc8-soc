@@ -11,7 +11,7 @@
 //   5. the byte 0x80 sent into uart_rx makes the PWM 50 %  (UART RX -> timer)
 //   6. vin = 0.300 V  ->  "296mV", gpio_out = 76 (0x4C)
 //   7. no bus error, and (RTL only) the AXI4-Lite and APB protocol rules
-// RTL:   iverilog -g2005 -o sim/soc.out tb/tb_soc.v tb/amba_checker.v src/*.v
+// RTL:   iverilog -g2005 -o sim/soc.out tb/tb_soc.v tb/amba_checker.v rtl/*.v
 // Gate:  compile with -DGATE_LEVEL and the netlist (real 868 clocks per bit)
 // Experiment switches: remove the // at the start of one line below.
 // They change the RTL too, because this file is compiled first.

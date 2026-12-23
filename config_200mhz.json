@@ -1,6 +1,6 @@
 {
     "DESIGN_NAME": "risc8_soc_top",
-    "VERILOG_FILES": "dir::src/*.v",
+    "VERILOG_FILES": "dir::rtl/*.v",
 
     "CLOCK_PORT": "clk",
     "CLOCK_PERIOD": 5,
